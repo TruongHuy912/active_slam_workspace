@@ -18,10 +18,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Sequence
+from pathlib import Path
+import time
+from typing import Optional, Sequence
 
 from geometry_msgs.msg import PoseStamped
 
+from bumperbot_active_slam.g2o_parser import load_weighted_pose_graph_from_g2o
+from bumperbot_active_slam.hallucinated_graph import HallucinationConfig, PathPose, hallucinate_graph
+from bumperbot_active_slam.weighted_pose_graph import WeightedPoseGraph
 from bumperbot_active_slam.entropy_utils import (
     Cell,
     GridMeta,
@@ -47,6 +52,126 @@ class AslamUtility:
     distance: float
     path_cells: list[Cell]
     pose_graph_fallback: bool
+
+
+@dataclass(frozen=True)
+class DoptDryRunResult:
+    available: bool
+    source: str
+    score: float = 0.0
+    sampled_path_nodes: int = 0
+    odom_edges_added: int = 0
+    loop_closure_edges_added: int = 0
+    skipped_reason: Optional[str] = None
+    debug: dict | None = None
+
+
+class DoptDryRunEvaluator:
+    """Cached offline D-opt evaluator used only for runtime dry-run logging."""
+
+    def __init__(self) -> None:
+        self._cached_graph: Optional[WeightedPoseGraph] = None
+        self._cached_file = ""
+        self._cached_mtime = 0.0
+        self._loaded_at = 0.0
+
+    def evaluate(
+        self,
+        planner_poses: Sequence[PoseStamped],
+        *,
+        pose_graph_source: str,
+        pose_graph_file: str,
+        reload_period_sec: float,
+    ) -> DoptDryRunResult:
+        source = str(pose_graph_source or "none")
+        if source == "none":
+            return DoptDryRunResult(False, source, skipped_reason="no_pose_graph_source")
+        if source != "g2o_file":
+            return DoptDryRunResult(False, source, skipped_reason="unsupported_pose_graph_source")
+
+        file_text = str(pose_graph_file or "").strip()
+        if not file_text:
+            return DoptDryRunResult(False, source, skipped_reason="g2o_file_empty")
+        path = Path(file_text).expanduser()
+        if not path.exists():
+            return DoptDryRunResult(
+                False,
+                source,
+                skipped_reason="g2o_file_missing",
+                debug={"path": str(path)},
+            )
+
+        graph = self._load_g2o_graph(path, max(0.0, float(reload_period_sec)))
+        if graph is None:
+            return DoptDryRunResult(
+                False,
+                source,
+                skipped_reason="g2o_file_parse_error",
+                debug={"path": str(path)},
+            )
+
+        path_poses = path_poses_from_planner(planner_poses)
+        if len(path_poses) <= 1:
+            return DoptDryRunResult(False, source, skipped_reason="planner_path_too_short")
+
+        result = hallucinate_graph(graph, path_poses, HallucinationConfig())
+        if result.skipped_reason:
+            return DoptDryRunResult(
+                False,
+                source,
+                skipped_reason=result.skipped_reason,
+                debug=result.debug,
+            )
+        return DoptDryRunResult(
+            True,
+            source,
+            score=result.score,
+            sampled_path_nodes=result.sampled_path_nodes,
+            odom_edges_added=result.odom_edges_added,
+            loop_closure_edges_added=result.loop_closure_edges_added,
+            debug=result.debug,
+        )
+
+    def _load_g2o_graph(self, path: Path, reload_period_sec: float) -> Optional[WeightedPoseGraph]:
+        now = time.monotonic()
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            return None
+        cache_valid = (
+            self._cached_graph is not None
+            and self._cached_file == str(path)
+            and self._cached_mtime == mtime
+            and (now - self._loaded_at) < reload_period_sec
+        )
+        if cache_valid:
+            return self._cached_graph
+        try:
+            graph = load_weighted_pose_graph_from_g2o(path)
+        except Exception:
+            self._cached_graph = None
+            self._cached_file = str(path)
+            self._cached_mtime = mtime
+            self._loaded_at = now
+            return None
+        self._cached_graph = graph
+        self._cached_file = str(path)
+        self._cached_mtime = mtime
+        self._loaded_at = now
+        return graph
+
+
+def path_poses_from_planner(planner_poses: Sequence[PoseStamped]) -> list[PathPose]:
+    converted: list[PathPose] = []
+    previous: Optional[PathPose] = None
+    for pose_stamped in planner_poses:
+        position = pose_stamped.pose.position
+        current = PathPose(float(position.x), float(position.y), 0.0)
+        if previous is not None:
+            current = PathPose(current.x, current.y, math.atan2(current.y - previous.y, current.x - previous.x))
+        converted.append(current)
+        previous = current
+    return converted
 
 
 def compute_entropy(

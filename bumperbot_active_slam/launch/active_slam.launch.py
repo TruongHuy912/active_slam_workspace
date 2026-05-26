@@ -11,6 +11,8 @@ def generate_launch_description():
     enable_navigation = LaunchConfiguration("enable_navigation")
     global_costmap_topic = LaunchConfiguration("global_costmap_topic")
     algorithm_mode = LaunchConfiguration("algorithm_mode")
+    pose_graph_source = LaunchConfiguration("pose_graph_source")
+    pose_graph_file = LaunchConfiguration("pose_graph_file")
     config_file = PathJoinSubstitution(
         [
             FindPackageShare("bumperbot_active_slam"),
@@ -39,6 +41,16 @@ def generate_launch_description():
         default_value="aslam_original",
         description="Active SLAM algorithm mode: aslam_original or legacy_nav2_safe.",
     )
+    pose_graph_source_arg = DeclareLaunchArgument(
+        "pose_graph_source",
+        default_value="none",
+        description="D-opt dry-run pose graph source: none or g2o_file.",
+    )
+    pose_graph_file_arg = DeclareLaunchArgument(
+        "pose_graph_file",
+        default_value="",
+        description="Absolute .g2o pose graph path used only for D-opt dry-run scoring.",
+    )
 
     active_slam_node = Node(
         package="bumperbot_active_slam",
@@ -51,6 +63,8 @@ def generate_launch_description():
             {"enable_navigation": ParameterValue(enable_navigation, value_type=bool)},
             {"global_costmap_topic": global_costmap_topic},
             {"algorithm_mode": algorithm_mode},
+            {"pose_graph_source": pose_graph_source},
+            {"pose_graph_file": pose_graph_file},
         ],
     )
 
@@ -59,5 +73,7 @@ def generate_launch_description():
         enable_navigation_arg,
         global_costmap_topic_arg,
         algorithm_mode_arg,
+        pose_graph_source_arg,
+        pose_graph_file_arg,
         active_slam_node,
     ])

@@ -18,7 +18,7 @@ active_slam_explorer:
     frontier_collection_time_sec: 3.0
     min_raw_frontiers_before_planning: 5
     max_goal_search_time_sec: 15.0
-    frontier_clustering_mode: "mean_shift_like"
+    frontier_clustering_mode: "radius_merge"
     frontier_merge_radius: 0.5
     frontier_meanshift_bandwidth: 1.0
     frontier_meanshift_max_iterations: 20
@@ -50,6 +50,12 @@ active_slam_explorer:
     w_distance: 1.0
     enable_navigation: true
     use_pose_graph_score: false
+    pose_graph_score_dry_run: false
+    pose_graph_score_weight: 1.0
+    pose_graph_source: "none"
+    pose_graph_file: ""
+    pose_graph_reload_period_sec: 2.0
+    pose_graph_log_scores: false
     decision_rate_hz: 0.2
     goal_reached_distance: 0.3
     goal_timeout_sec: 180.0

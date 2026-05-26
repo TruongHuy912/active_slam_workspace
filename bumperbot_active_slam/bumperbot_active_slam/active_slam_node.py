@@ -22,7 +22,7 @@ from rclpy.time import Time
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from bumperbot_active_slam.active_slam_types import CandidateGoal, GoalValidationResult, ScoredFrontier
-from bumperbot_active_slam.aslam_core import compute_aslam_utility
+from bumperbot_active_slam.aslam_core import DoptDryRunEvaluator, compute_aslam_utility
 from bumperbot_active_slam.entropy_utils import (
     Cell,
     GridMeta,
@@ -39,14 +39,15 @@ from bumperbot_active_slam.entropy_utils import (
 from bumperbot_active_slam.exploration_state import ExplorationState
 from bumperbot_active_slam.frontier_detector import FrontierCluster, detect_frontier_clusters
 from bumperbot_active_slam.frontier_suppression import FrontierSuppressionManager
+from bumperbot_active_slam.frontier_goal_search import FrontierGoalSearch
 from bumperbot_active_slam.frontier_filter import (
     FrontierPointFilter,
     clusters_from_points,
     costmap_value_at,
     find_nearest_free_cell,
+    first_blocked_costmap_cell,
     information_gain,
     is_acceptable_cost,
-    path_has_blocked_costmap_cell,
     path_has_occupied_cell,
 )
 from bumperbot_active_slam.marker_publisher import ActiveSlamMarkerPublisher
@@ -117,6 +118,7 @@ class ActiveSlamExplorer(Node):
             marker_topic=self.marker_topic,
             debug_visited_goals=self.debug_visited_goals,
         )
+        self.dopt_dry_run_evaluator = DoptDryRunEvaluator()
         self.rrt_detector = RrtFrontierDetector(
             eta=self.rrt_eta,
             samples_per_cycle=self.rrt_samples_per_cycle,
@@ -126,6 +128,15 @@ class ActiveSlamExplorer(Node):
             timeout_sec=self.frontier_buffer_timeout_sec,
             merge_radius=self.frontier_merge_radius,
             min_cluster_size=1,
+        )
+        self.frontier_goal_search = FrontierGoalSearch(
+            allow_inflated_frontier_for_goal_search=self.allow_inflated_frontier_for_goal_search,
+            allow_unknown_frontier_for_goal_search=self.allow_unknown_frontier_for_goal_search,
+            enable_offset_goal_candidates=self.enable_offset_goal_candidates,
+            frontier_goal_offset_min=self.frontier_goal_offset_min,
+            frontier_goal_offset_max=self.frontier_goal_offset_max,
+            frontier_goal_offset_step=self.frontier_goal_offset_step,
+            nav_goal_costmap_threshold=self.nav_goal_costmap_threshold,
         )
         self.frontier_suppression = FrontierSuppressionManager(
             radius=self.frontier_suppression_radius,
@@ -156,11 +167,36 @@ class ActiveSlamExplorer(Node):
         self.known_probability = float(self.declare_parameter("known_probability", 0.45).value)
         self.w_entropy = float(self.declare_parameter("w_entropy", 1.0).value)
         self.w_distance = float(self.declare_parameter("w_distance", 1.0).value)
+        self.use_pose_graph_score = bool(self.declare_parameter("use_pose_graph_score", False).value)
+        self.pose_graph_score_dry_run = bool(self.declare_parameter("pose_graph_score_dry_run", False).value)
+        self.pose_graph_score_weight = float(self.declare_parameter("pose_graph_score_weight", 1.0).value)
+        self.pose_graph_source = str(self.declare_parameter("pose_graph_source", "none").value)
+        self.pose_graph_file = str(self.declare_parameter("pose_graph_file", "").value)
+        self.pose_graph_reload_period_sec = float(self.declare_parameter("pose_graph_reload_period_sec", 2.0).value)
+        self.pose_graph_log_scores = bool(self.declare_parameter("pose_graph_log_scores", False).value)
         self.enable_navigation = bool(self.declare_parameter("enable_navigation", True).value)
         self.decision_rate_hz = float(self.declare_parameter("decision_rate_hz", 0.2).value)
         self.goal_reached_distance = float(self.declare_parameter("goal_reached_distance", 0.3).value)
         self.goal_timeout_sec = float(self.declare_parameter("goal_timeout_sec", 180.0).value)
         self.frontier_goal_offset = float(self.declare_parameter("frontier_goal_offset", 0.3).value)
+        self.allow_inflated_frontier_for_goal_search = bool(
+            self.declare_parameter("allow_inflated_frontier_for_goal_search", False).value
+        )
+        self.allow_unknown_frontier_for_goal_search = bool(
+            self.declare_parameter("allow_unknown_frontier_for_goal_search", False).value
+        )
+        self.enable_offset_goal_candidates = bool(
+            self.declare_parameter("enable_offset_goal_candidates", True).value
+        )
+        self.frontier_goal_offset_min = float(
+            self.declare_parameter("frontier_goal_offset_min", self.frontier_goal_offset).value
+        )
+        self.frontier_goal_offset_max = float(
+            self.declare_parameter("frontier_goal_offset_max", self.frontier_goal_offset).value
+        )
+        self.frontier_goal_offset_step = float(
+            self.declare_parameter("frontier_goal_offset_step", 0.15).value
+        )
         self.goal_search_radius_cells = int(self.declare_parameter("goal_search_radius_cells", 8).value)
         self.costmap_clearing_threshold = int(self.declare_parameter("costmap_clearing_threshold", 70).value)
         self.frontier_costmap_threshold = int(
@@ -168,6 +204,9 @@ class ActiveSlamExplorer(Node):
         )
         self.nav_goal_costmap_threshold = int(
             self.declare_parameter("nav_goal_costmap_threshold", self.costmap_clearing_threshold).value
+        )
+        self.nav_goal_path_costmap_threshold = int(
+            self.declare_parameter("nav_goal_path_costmap_threshold", self.nav_goal_costmap_threshold).value
         )
         self.allow_unknown_goal = bool(self.declare_parameter("allow_unknown_goal", False).value)
         self.info_radius = float(self.declare_parameter("info_radius", 1.0).value)
@@ -461,13 +500,15 @@ class ActiveSlamExplorer(Node):
         filtered_points: list[Point2D] = []
         fallback_candidate_points: list[Point2D] = []
         for point in clustered_points:
+            point_cell = world_to_map(point[0], point[1], meta)
             cost, reason = costmap_value_at(self.latest_costmap, self.global_frame, point)
+            target_status = self.frontier_goal_search.classify_frontier_target(point, point_cell, cost, reason)
             cost_ok = cost is not None and is_acceptable_cost(
                 cost,
                 self.frontier_costmap_threshold,
                 self.allow_unknown_goal,
             )
-            if not cost_ok:
+            if not cost_ok and not target_status.keep_for_goal_search:
                 group = self.record_costmap_rejection(
                     point,
                     cost,
@@ -488,7 +529,16 @@ class ActiveSlamExplorer(Node):
 
             self.increment_stage_count("frontier_cost_accepted")
 
-            if cost is not None and self.costmap_clearing_threshold <= cost < self.frontier_costmap_threshold:
+            if not cost_ok and target_status.keep_for_goal_search:
+                self.log_throttled(
+                    "keeping_costmap_frontier_for_goal_search",
+                    "Keeping frontier target for Nav2 offset goal search: "
+                    f"status={target_status.reason}, cost={cost if cost is not None else 'None'}, "
+                    f"frontier=({point[0]:.2f},{point[1]:.2f})",
+                    level="info",
+                    period_sec=5.0,
+                )
+            elif cost is not None and self.costmap_clearing_threshold <= cost < self.frontier_costmap_threshold:
                 self.log_throttled(
                     "keeping_inflated_frontier",
                     "Keeping inflated frontier for scoring: "
@@ -714,6 +764,8 @@ class ActiveSlamExplorer(Node):
                 entropy_value = normalized_entropy
                 pose_graph_fallback = False
 
+            self.maybe_log_dopt_dry_run(nav_goal.planner_path.poses, frontier_xy)
+
             scored.append(
                 ScoredFrontier(
                     cluster=cluster,
@@ -744,6 +796,41 @@ class ActiveSlamExplorer(Node):
             )
         return scored
 
+    def maybe_log_dopt_dry_run(self, planner_poses, frontier_xy: Point2D) -> None:
+        if not self.pose_graph_score_dry_run:
+            return
+        result = self.dopt_dry_run_evaluator.evaluate(
+            planner_poses,
+            pose_graph_source=self.pose_graph_source,
+            pose_graph_file=self.pose_graph_file,
+            reload_period_sec=self.pose_graph_reload_period_sec,
+        )
+        if not self.pose_graph_log_scores:
+            return
+        if result.available:
+            self.log_throttled(
+                "dopt_dry_run_available",
+                "D-opt dry-run: "
+                f"available=true score={result.score:.6f} "
+                f"sampled_path_nodes={result.sampled_path_nodes} "
+                f"odom_edges_added={result.odom_edges_added} "
+                f"loop_closure_edges_added={result.loop_closure_edges_added} "
+                f"source={result.source} "
+                f"frontier=({frontier_xy[0]:.2f},{frontier_xy[1]:.2f})",
+                level="info",
+                period_sec=5.0,
+            )
+            return
+        detail = f"reason={result.skipped_reason or 'unavailable'} source={result.source}"
+        if result.debug and "path" in result.debug:
+            detail += f" path={result.debug['path']}"
+        self.log_throttled(
+            f"dopt_dry_run_skipped_{result.skipped_reason or 'unavailable'}",
+            f"D-opt dry-run skipped: {detail}",
+            level="info",
+            period_sec=10.0,
+        )
+
     def compute_navigation_goal(
         self,
         map_msg: OccupancyGrid,
@@ -753,54 +840,75 @@ class ActiveSlamExplorer(Node):
         frontier_xy: Point2D,
     ) -> Optional[CandidateGoal]:
         self.set_goal_validation_failure("goal", "goal_invalid")
-        centroid_candidate = self.evaluate_goal_candidate(map_msg, meta, robot_xy, robot_cell, frontier_xy, used_offset=False)
-        if centroid_candidate is not None:
-            return centroid_candidate
+        frontier_cell = world_to_map(frontier_xy[0], frontier_xy[1], meta)
+        centroid_cost, centroid_reason = costmap_value_at(self.latest_costmap, self.global_frame, frontier_xy)
 
-        centroid_rejection = self._last_goal_rejection_reason
-        centroid_validation = self._last_goal_validation_result
-        if centroid_validation.stage == "goal_costmap" and self.enable_nav2_goal_fallback:
-            fallback_candidate = self.find_nav2_safe_goal_near_frontier(map_msg, meta, robot_xy, robot_cell, frontier_xy)
-            if fallback_candidate is not None:
+        def validate_goal(goal_xy: Point2D, used_offset: bool):
+            return self.evaluate_goal_candidate(
+                map_msg,
+                meta,
+                robot_xy,
+                robot_cell,
+                goal_xy,
+                used_offset=used_offset,
+            )
+
+        def lookup_cell(goal_xy: Point2D) -> Optional[Cell]:
+            return world_to_map(goal_xy[0], goal_xy[1], meta)
+
+        def lookup_cost(goal_xy: Point2D) -> tuple[Optional[int], str]:
+            return costmap_value_at(self.latest_costmap, self.global_frame, goal_xy)
+
+        result = self.frontier_goal_search.search(
+            frontier_xy=frontier_xy,
+            frontier_cell=frontier_cell,
+            robot_xy=robot_xy,
+            centroid_cost=centroid_cost,
+            centroid_cost_reason=centroid_reason,
+            validate_goal=validate_goal,
+            cell_lookup=lookup_cell,
+            cost_lookup=lookup_cost,
+            validation_reason=lambda: self._last_goal_validation_result.reason,
+        )
+        if result.accepted and result.candidate_goal is not None:
+            selected_goal = result.candidate_goal
+            if result.used_offset_goal or result.target_status.reason != "centroid_usable_as_goal":
                 self.log_throttled(
-                    "nav2_safe_goal_fallback",
-                    "ROS 2/Nav2 adaptation fallback: centroid cost rejected, using nearby safe goal "
-                    f"frontier=({frontier_xy[0]:.2f},{frontier_xy[1]:.2f}) "
-                    f"nav_goal=({fallback_candidate.xy[0]:.2f},{fallback_candidate.xy[1]:.2f}) "
-                    f"frontier_cost={self.costmap_value_for_log(frontier_xy)} "
-                    f"nav_goal_cost={fallback_candidate.costmap_cost} "
-                    f"min_goal_clearance={fallback_candidate.min_goal_clearance:.2f} "
-                    f"path_max_cost={fallback_candidate.path_max_cost} "
-                    f"path_min_clearance={fallback_candidate.path_min_clearance:.2f} "
-                    f"used_directional_fallback=true",
-                    level="warn",
+                    "frontier_goal_search_selected_offset",
+                    "ROS 2/Nav2 adaptation goal search selected actual nav goal: "
+                    f"frontier_centroid=({frontier_xy[0]:.2f},{frontier_xy[1]:.2f}) "
+                    f"centroid_cost={centroid_cost if centroid_cost is not None else centroid_reason or 'None'} "
+                    f"centroid_status={result.target_status.reason} "
+                    f"actual_nav_goal=({selected_goal.xy[0]:.2f},{selected_goal.xy[1]:.2f}) "
+                    f"offset_used={result.offset_used:.2f}",
+                    level="info",
                     period_sec=5.0,
                 )
-                return fallback_candidate
+            return selected_goal
 
-        if self.frontier_goal_offset <= 0.0:
-            self._last_goal_rejection_reason = centroid_rejection
-            self._last_goal_validation_result = centroid_validation
-            return None
-
-        if self.algorithm_mode == "aslam_original":
-            self.log_throttled(
-                "aslam_offset_fallback",
-                "ROS 2/Nav2 adaptation fallback: centroid failed costmap/planner validation, trying frontier_goal_offset.",
-                level="warn",
-                period_sec=10.0,
+        if self._last_goal_validation_result.reason == "goal_invalid" or not result.attempts:
+            self.set_goal_validation_failure(
+                "goal_costmap",
+                result.reason,
+                cost=centroid_cost,
+                threshold=self.nav_goal_costmap_threshold,
             )
-        offset_xy = offset_frontier_toward_robot(frontier_xy, robot_xy, self.frontier_goal_offset)
-        offset_cell = world_to_map(offset_xy[0], offset_xy[1], meta)
-        if offset_cell is None:
-            self.set_goal_validation_failure("goal_costmap", "offset_off_map")
-            return None
-        free_goal_cell = find_nearest_free_cell(map_msg.data, meta, offset_cell, self.goal_search_radius_cells)
-        if free_goal_cell is None:
-            self.set_goal_validation_failure("goal_costmap", "no_free_offset_goal")
-            return None
-        free_goal_xy = map_to_world(free_goal_cell[0], free_goal_cell[1], meta)
-        return self.evaluate_goal_candidate(map_msg, meta, robot_xy, robot_cell, free_goal_xy, used_offset=True)
+        attempt_summary = ", ".join(
+            f"{attempt.offset:.2f}:{attempt.reason}" for attempt in result.attempts[:4]
+        )
+        if len(result.attempts) > 4:
+            attempt_summary += ", ..."
+        self.log_throttled(
+            "frontier_goal_search_failed",
+            "Frontier goal search failed: "
+            f"frontier_centroid=({frontier_xy[0]:.2f},{frontier_xy[1]:.2f}) "
+            f"centroid_cost={centroid_cost if centroid_cost is not None else centroid_reason or 'None'} "
+            f"centroid_status={result.target_status.reason} "
+            f"reason={result.reason} attempts=[{attempt_summary or 'none'}]",
+            level="info",
+            period_sec=5.0,
+        )
+        return None
 
     def find_nav2_safe_goal_near_frontier(
         self,
@@ -919,7 +1027,10 @@ class ActiveSlamExplorer(Node):
             self.set_goal_validation_failure("goal_costmap", "off_map_goal")
             return None
 
-        threshold = self.nav_goal_costmap_threshold if cost_threshold is None else cost_threshold
+        goal_threshold = self.nav_goal_costmap_threshold
+        if cost_threshold is not None:
+            goal_threshold = min(goal_threshold, cost_threshold)
+        path_threshold = self.nav_goal_path_costmap_threshold if cost_threshold is None else cost_threshold
         cost, reason = costmap_value_at(self.latest_costmap, self.global_frame, goal_xy)
         if reason == "waiting_costmap":
             self.log_throttled(
@@ -933,16 +1044,16 @@ class ActiveSlamExplorer(Node):
                 f"Global costmap frame '{self.latest_costmap.header.frame_id}' differs from global_frame '{self.global_frame}'.",
                 level="warn",
             )
-        if cost is None or not is_acceptable_cost(cost, threshold, self.allow_unknown_goal):
-            detail = self.costmap_rejection_group(cost, reason, threshold=threshold)
+        if cost is None or not is_acceptable_cost(cost, goal_threshold, self.allow_unknown_goal):
+            detail = self.costmap_rejection_group(cost, reason, threshold=goal_threshold)
             self.set_goal_validation_failure(
                 "goal_costmap",
                 detail,
                 cost=cost,
-                threshold=threshold,
+                threshold=goal_threshold,
             )
             if record_costmap_rejection:
-                self.record_costmap_rejection(goal_xy, cost, reason, threshold=threshold, role="nav_goal", count=False)
+                self.record_costmap_rejection(goal_xy, cost, reason, threshold=goal_threshold, role="nav_goal", count=False)
             return None
         self.increment_stage_count("nav_goal_cost_accepted")
 
@@ -954,14 +1065,28 @@ class ActiveSlamExplorer(Node):
             self.set_goal_validation_failure("planner", "planner_empty_path")
             return None
         self.increment_stage_count("planner_accepted")
-        if path_has_blocked_costmap_cell(
+        blocked_path = first_blocked_costmap_cell(
             planner_path,
             self.latest_costmap,
             self.global_frame,
-            threshold,
+            path_threshold,
             self.allow_unknown_goal,
-        ):
-            self.set_goal_validation_failure("path_costmap", "path_blocked_costmap", threshold=threshold)
+        )
+        if blocked_path is not None:
+            blocked_reason, blocked_cost, blocked_cell, blocked_xy, blocked_index = blocked_path
+            self.log_throttled(
+                "path_blocked_costmap_detail",
+                "Path blocked by costmap: "
+                f"reason={blocked_reason}, "
+                f"cost={blocked_cost if blocked_cost is not None else 'None'}, "
+                f"threshold={path_threshold}, "
+                f"xy={blocked_xy if blocked_xy is not None else 'None'}, "
+                f"cell={blocked_cell if blocked_cell is not None else 'None'}, "
+                f"path_index={blocked_index}",
+                level="info",
+                period_sec=2.0,
+            )
+            self.set_goal_validation_failure("path_costmap", "path_blocked_costmap", cost=blocked_cost, threshold=path_threshold)
             return None
 
         path_max_cost, path_min_clearance = self.path_cost_and_clearance(map_msg, planner_path)

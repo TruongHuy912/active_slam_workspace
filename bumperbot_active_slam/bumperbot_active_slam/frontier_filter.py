@@ -78,27 +78,43 @@ def path_has_blocked_costmap_cell(
     threshold: int,
     allow_unknown_goal: bool,
 ) -> bool:
+    return first_blocked_costmap_cell(path, costmap, global_frame, threshold, allow_unknown_goal) is not None
+
+
+def first_blocked_costmap_cell(
+    path: Path,
+    costmap: Optional[OccupancyGrid],
+    global_frame: str,
+    threshold: int,
+    allow_unknown_goal: bool,
+) -> Optional[tuple[str, Optional[int], Optional[Cell], Optional[Point2D], int]]:
+    """Return the first path cell rejected by costmap safety, if any."""
+
     if costmap is None:
-        return True
+        return "costmap_missing", None, None, None, -1
     if costmap.header.frame_id and costmap.header.frame_id != global_frame:
-        return True
+        return "frame_mismatch", None, None, None, -1
 
     meta = grid_meta_from_map_info(costmap.info)
     previous_cell: Optional[Cell] = None
-    for pose in path.poses:
+    for path_index, pose in enumerate(path.poses):
         xy = (float(pose.pose.position.x), float(pose.pose.position.y))
         cell = world_to_map(xy[0], xy[1], meta)
         if cell is None:
-            return True
+            return "outside", None, None, xy, path_index
         segment = [cell] if previous_cell is None else bresenham(previous_cell, cell)
         for sx, sy in segment:
             if not (0 <= sx < meta.width and 0 <= sy < meta.height):
-                return True
+                return "outside", None, (sx, sy), None, path_index
             cost = int(costmap.data[sy * meta.width + sx])
-            if not is_acceptable_cost(cost, threshold, allow_unknown_goal):
-                return True
+            if cost < 0 and not allow_unknown_goal:
+                return "unknown", cost, (sx, sy), map_to_world(sx, sy, meta), path_index
+            if cost >= 100:
+                return "lethal", cost, (sx, sy), map_to_world(sx, sy, meta), path_index
+            if cost >= threshold:
+                return "inflated_above_threshold", cost, (sx, sy), map_to_world(sx, sy, meta), path_index
         previous_cell = cell
-    return False
+    return None
 
 
 def path_has_occupied_cell(data: Sequence[int], meta: GridMeta, path_cells: list[Cell]) -> bool:
